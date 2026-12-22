@@ -101,9 +101,20 @@
  * Only the physical RIGHT hand swiping to the user's left = next, and only the physical
  * LEFT hand swiping to the user's right = prev. Anything else, or an unknown hand, is
  * nothing.
- * A hand lost for up to maxGapMs is bridged, and travel needed follows the apparent size
- * of the hand (far = less, near = more).
+ * A hand lost for up to maxGapMs is bridged: its position is predicted from its recent
+ * velocity and it is re-joined if it reappears near that path. The prediction is only a
+ * gate; it never counts as travel. Travel needed follows the apparent size of the hand
+ * (far = less, near = more).
  * x is where the movement is in the user's view (0 left .. 1 right, null = still).
+ *
+ * Landmark track (all 21 points, one track per hand; fills short misses, smooths jitter):
+ *   var k = window.Gestures.createTracker(opts);
+ *   var tracked = k.see(hands, tMs);  // every model result, same hands and clock as above
+ *     // -> [{ id, landmarks, raw, handedness, score, predicted }]; feed this to update()
+ *     //    and see(). predicted: the model missed this hand; landmarks are held still.
+ *   var dots = k.at(tMs);             // every camera / display frame
+ *     // -> [{ id, landmarks, handedness, predicted }]; moving points, for drawing only
+ * A predicted hand can only hold a fist grab still. It never moves the view or turns a page.
  *
  * Camera view only. Never connect these events to equipment.
  */
@@ -189,13 +200,17 @@
     var pending = null;      // { count, frames } waiting out the hysteresis
     var grab = null;         // { raw, held, sepRaw, sepHeld }
     var lost = false;        // a two-fist grab lost a hand
+    var frozen = false;      // a grab held still while the model misses a hand
     var emptyFrames = 0;     // frames with no fist while lost
     var lastT = null;
 
     function measure(fists) {
-      if (fists.length === 1) return { p: fists[0].p, sep: 0 };
+      // key: which tracked hands these are (empty without a tracker).
+      var key = fists.map(function (f) { return f.id; }).sort().join();
+      if (fists.length === 1) return { p: fists[0].p, sep: 0, key: key };
       var a = fists[0].p, b = fists[1].p;
       return {
+        key: key,
         p: { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 },
         sep: length(a.x - b.x, a.y - b.y)
       };
@@ -203,12 +218,13 @@
 
     function anchor(m) {
       var sep = Math.max(m.sep, cfg.minSeparation);
-      grab = { raw: m.p, held: m.p, sepRaw: sep, sepHeld: sep };
+      grab = { raw: m.p, held: m.p, sepRaw: sep, sepHeld: sep, key: m.key };
     }
 
     function move(m, events) {
       var sep = Math.max(m.sep, cfg.minSeparation);
-      if (length(m.p.x - grab.raw.x, m.p.y - grab.raw.y) > cfg.jumpLimit ||
+      if (m.key !== grab.key || // a different hand: never carry the grab across to it
+          length(m.p.x - grab.raw.x, m.p.y - grab.raw.y) > cfg.jumpLimit ||
           (mode === 2 && Math.abs(sep - grab.sepRaw) > cfg.jumpLimit)) {
         anchor(m);
         return;
@@ -242,7 +258,8 @@
       }
 
       if (count === mode) {
-        var resumed = pending !== null || gap;
+        var resumed = pending !== null || gap || frozen;
+        frozen = false;
         pending = null;
         if (!mode) return;
         if (resumed || !grab) anchor(measure(fists));
@@ -257,6 +274,7 @@
       if (pending.frames < need) return;
 
       pending = null;
+      frozen = false;
       if (mode === 2 && count === 1 && seen < 2) {
         mode = 0;
         grab = null;
@@ -271,7 +289,7 @@
 
     function describe(seen) {
       if (lost) return 'Paused: lost a hand. Open your fist.';
-      if (pending && mode) return 'Holding';
+      if ((pending || frozen) && mode) return 'Holding';
       if (mode === 1) return 'Rotate';
       if (mode === 2) return 'Pan / zoom';
       return seen ? 'Ready' : 'No hands';
@@ -282,16 +300,27 @@
       var gap = lastT !== null && (tMs - lastT > cfg.maxGapMs || tMs < lastT);
       lastT = tMs;
 
-      var fists = [], seen = 0;
+      var fists = [], seen = 0, missed = 0; // missed: fists that are only predicted
       (hands || []).forEach(function (hand) {
         var lm = hand && hand.landmarks;
         if (!valid(lm)) return;
+        if (hand.predicted) {
+          if (isFist(lm, cfg.aspect)) missed++;
+          return;
+        }
         seen++;
-        if (isFist(lm, cfg.aspect)) fists.push({ p: palm(lm, cfg.aspect) });
+        if (isFist(lm, cfg.aspect)) fists.push({ p: palm(lm, cfg.aspect), id: hand.id });
       });
       fists = fists.slice(0, 2);
 
-      grabStep(fists, seen, gap, events);
+      // A short miss keeps the grab, held still. A predicted hand never starts, adds to
+      // or moves one.
+      if (!lost && fists.length < mode && fists.length + missed >= mode) {
+        frozen = true;
+        pending = null;
+      } else {
+        grabStep(fists, seen, gap, events);
+      }
       return { events: events, state: describe(seen), grabbing: mode !== 0 || lost };
     }
 
@@ -307,11 +336,21 @@
     maxCells: 0.75,        // same, when movement is spread over this share of an 8 x 6 grid
     maxShift: 30,          // same, when the typical pixel changed this much
     travel: 0.25,          // sideways travel that fires, fraction of width
-    windowMs: 400,         // ... within this time
+    windowMs: 400,         // ... within this time (longer only across a dropout, see next)
+    bridgeMinSpeed: 0.6,   // across a dropout, the whole stroke must average this (widths/s)
     slope: 0.7,            // |dy| must be under this share of |dx|
-    maxGapMs: 250,         // a hand lost up to this long is bridged; longer ends the movement
+    maxGapMs: 500,         // a hand lost up to this long is bridged; longer ends the movement
     bridgeAfterMs: 150,    // positions further apart in time than this span a dropout
     bridgeSpeed: 2.5,      // across a dropout, faster than this (widths/s) is another thing
+    velocityMs: 200,       // recent velocity is measured over this long
+    coastAhead: 1.5,       // the predicted path reaches this far past constant velocity ...
+    coastReach: 0.4,       // ... but never farther than this from where the hand was lost
+    coastDist: 0.15,       // a hand reappearing this close to the predicted path is re-joined
+    modelStep: 0.015,      // smallest real step between model positions (they have no jitter
+                           // from the picture, unlike the movement's 0.03)
+    confirmAfterMs: 250,   // after a longer gap the model must see the same hand again
+    stallMs: 500,          // camera images further apart than this: start over
+    flipMs: 250,           // a wrong label lasting up to this long can be overruled
     joinDist: 0.15,        // a briefly flipped label must be this close to the hand's track
     refSize: 0.08,         // wrist to middle knuckle (width units) where scale is 1
     minScale: 0.6,         // limits on how far distance changes the thresholds
@@ -319,8 +358,8 @@
     sizeSamples: 15,       // sightings the hand size is taken over (median)
     lockoutMs: 800,        // nothing fires this soon after a turn
     returnMs: 1200,        // opposite direction ignored this long (return stroke)
-    minScore: 0.7,         // model handedness less sure than this is unknown
-    beforeMs: 500,         // a hand seen this long before a stroke can own it
+    minScore: 0.6,         // model handedness less sure than this is unknown
+    beforeMs: 750,         // a hand seen this long before a stroke can own it
     waitMs: 250,           // wait this long for a late model result, then give up
     nearX: 0.25,           // a seen hand must be this close to the movement to own it
     nearY: 0.35,           // (fractions of width; the arm pulls the movement downwards)
@@ -342,15 +381,75 @@
     var lastDir = 0;         // +1 = next, -1 = prev
     var sightings = [];      // { t, side, x, y, size } from the hand model, user view
     var pending = null;      // a stroke still waiting to learn which hand made it
+    var parked = null;       // trail set aside because the latest movement did not fit it
+    var tracks = { left: [], right: [] }; // where the model saw each hand, for re-joining
+    var fresh = { left: false, right: false };
+    var lastIgnored = -Infinity; // last whole-picture change
+
+    function forget() {
+      trail = [];
+      parked = null;
+      tracks = { left: [], right: [] };
+      fresh = { left: false, right: false };
+    }
+
+    // Recent velocity in widths per ms, or null if there is no recent movement to go by.
+    function velocity(path) {
+      var end = path.length - 1, from = end;
+      while (from > 0 && path[end].t - path[from - 1].t <= cfg.velocityMs) from--;
+      if (from === end && end > 0 && path[end].t - path[end - 1].t <= cfg.bridgeAfterMs) from = end - 1;
+      var dt = path[end].t - path[from].t;
+      if (!(dt > 0)) return null;
+      return { x: (path[end].x - path[from].x) / dt, y: (path[end].y - path[from].y) / dt };
+    }
+
+    // Can p continue this path? After a dropout it must be near where the hand was
+    // heading: anywhere from where it was lost (it may have stopped) to the predicted
+    // point. strict (model positions): an unknown velocity predicts no movement.
+    function joins(path, p, scale, strict) {
+      var last = path[path.length - 1], dt = p.t - last.t;
+      if (!(dt > 0) || dt > cfg.maxGapMs) return false;
+      var far = length(p.x - last.x, p.y - last.y);
+      var fastest = cfg.bridgeSpeed * scale * dt / 1000;
+      if (dt <= cfg.bridgeAfterMs) return !strict || far <= Math.max(cfg.coastDist * scale, fastest);
+      if (far > fastest) return false;
+      var v = velocity(path);
+      if (!v) return far <= (strict ? cfg.coastDist : cfg.coastReach) * scale;
+      var x = v.x * dt * cfg.coastAhead, y = v.y * dt * cfg.coastAhead;
+      var reach = length(x, y);
+      if (reach > cfg.coastReach * scale) {
+        x *= cfg.coastReach * scale / reach;
+        y *= cfg.coastReach * scale / reach;
+      }
+      var k = x || y ? ((p.x - last.x) * x + (p.y - last.y) * y) / (x * x + y * y) : 0;
+      k = Math.max(0, Math.min(1, k));
+      return length(p.x - last.x - x * k, p.y - last.y - y * k) <= cfg.coastDist * scale;
+    }
 
     function see(hands, tMs) {
+      var now = { left: [], right: [] };
       (hands || []).forEach(function (hand) {
-        var lm = hand && hand.landmarks;
+        // Predicted points are no sighting. From a tracker, take the unsmoothed points,
+        // so smoothing can never shorten a swipe.
+        if (!hand || hand.predicted) return;
+        var lm = hand.raw || hand.landmarks;
         var side = hand && hand.score >= cfg.minScore ? physicalSide(hand.handedness) : null;
         if (!side || !valid(lm)) return;
         var p = palm(lm, W / H);
         var size = dist3(lm[0], lm[9], W / H);
         sightings.push({ t: tMs, side: side, x: p.x, y: p.y, size: size });
+        now[side].push({ t: tMs, x: p.x, y: p.y });
+      });
+      ['left', 'right'].forEach(function (side) {
+        var found = now[side], track = tracks[side];
+        if (!found.length || tMs < lockUntil) return;
+        // Two hands with one label: no telling which is which.
+        if (found.length > 1) { tracks[side] = []; return; }
+        var scale = scaleOf(sightings.filter(function (s) { return s.side === side; }));
+        if (track.length && !joins(track, found[0], scale, true)) track = tracks[side] = [];
+        track.push(found[0]);
+        while (tMs - track[0].t > cfg.windowMs + cfg.maxGapMs) track.shift();
+        fresh[side] = true;
       });
       while (sightings.length && tMs - sightings[0].t > 2000) sightings.shift();
     }
@@ -395,7 +494,7 @@
         if (o.t < s.t) before = o;
         else if (o.t > s.t && !after) after = o;
       }
-      if (!before || !after || after.t - before.t > cfg.maxGapMs) return s.side;
+      if (!before || !after || after.t - before.t > cfg.flipMs) return s.side;
       var at = along([before, after], s.t);
       return length(s.x - at.x, s.y - at.y) <= cfg.joinDist ? before.side : s.side;
     }
@@ -414,6 +513,23 @@
       var side = right >= total * cfg.majority ? 'right' : left >= total * cfg.majority ? 'left' : null;
       // Another hand taking over at the end must not be outvoted by the earlier one.
       return latest && latest !== side ? null : side;
+    }
+
+    // After a long gap the movement may be something else: the model has to see the same
+    // hand again once the movement is back.
+    function confirmed(path, side) {
+      for (var i = path.length - 1; i > 0; i--) {
+        if (path[i].t - path[i - 1].t <= cfg.confirmAfterMs) continue;
+        var back = path[i].t;
+        return nearPath(path).some(function (s) { return s.t >= back && steadySide(s) === side; });
+      }
+      return true;
+    }
+
+    // owner(), or null while a long gap is still unconfirmed.
+    function sureOwner(path) {
+      var side = owner(path);
+      return side && confirmed(path, side) ? side : null;
     }
 
     // Turn the page only for the right hand and direction.
@@ -465,87 +581,355 @@
       return { x: 1 - (sumX / n + 0.5) / W, y: (sumY / n + 0.5) / W, area: area, ignored: false };
     }
 
-    // +1 / -1 if the latest movement in the trail is a swipe, else 0.
-    function direction() {
-      var end = trail[trail.length - 1];
-      var scale = scaleOf(nearPath(trail));
+    // {dir: +1 / -1, path, dropout} if the latest movement in the list is a swipe, else null.
+    function swipeIn(list, minStep) {
+      var end = list[list.length - 1];
+      var scale = scaleOf(nearPath(list));
       for (var sign = -1; sign <= 1; sign += 2) {
-        var steps = 0;
-        for (var i = trail.length - 2; i >= 0; i--) {
-          var step = (trail[i + 1].x - trail[i].x) * sign;
+        var steps = 0, dropout = false;
+        for (var i = list.length - 2; i >= 0; i--) {
+          var step = (list[i + 1].x - list[i].x) * sign;
           if (step < -0.04 * scale) break;  // went the other way before this
-          if (step >= 0.03 * scale) steps++;
-          var dx = (end.x - trail[i].x) * sign;
+          if (step >= minStep * scale) steps++;
+          if (list[i + 1].t - list[i].t > cfg.bridgeAfterMs) dropout = true;
+          var dx = (end.x - list[i].x) * sign, ms = end.t - list[i].t;
+          // The window must not cancel a bridged swipe, but a slow drift is still no swipe.
+          var quick = ms <= cfg.windowMs || (dropout && dx * 1000 >= cfg.bridgeMinSpeed * scale * ms);
           // Three sightings and two real steps: one jump between two things is not a swipe.
-          if (trail.length - i >= 3 && steps >= 2 && dx >= cfg.travel * scale &&
-              Math.abs(end.y - trail[i].y) < dx * cfg.slope) {
-            return -sign; // towards the user's left (-x) is next
+          if (quick && list.length - i >= 3 && steps >= 2 && dx >= cfg.travel * scale &&
+              Math.abs(end.y - list[i].y) < dx * cfg.slope) {
+            // towards the user's left (-x) is next
+            return { dir: -sign, path: list.slice(i), dropout: dropout };
           }
         }
       }
-      return 0;
+      return null;
+    }
+
+    // A swipe the model saw both ends of, with the hand lost in between. Needed when the
+    // camera movement was lost too.
+    function rejoined(tMs, out) {
+      ['left', 'right'].forEach(function (side) {
+        if (!fresh[side]) return;
+        fresh[side] = false;
+        var track = tracks[side];
+        if (out.event || track.length < 3) return;
+        var found = swipeIn(track, cfg.modelStep);
+        if (!found || !found.dropout || found.path[0].t <= lastIgnored) return;
+        if (side !== (found.dir > 0 ? 'right' : 'left') || owner(found.path) !== side) return;
+        turn(found.dir, side, tMs, out);
+        if (out.event) {
+          forget();
+          pending = null;
+        }
+      });
+    }
+
+    // Add one position of the moving area, keeping or dropping what came before.
+    function extend(p) {
+      if (trail.length) {
+        var scale = scaleOf(nearPath(trail));
+        if (parked && trail.length === 1 && joins(parked, p, scale)) {
+          trail = parked; // the one before was something else, seen while the hand was lost
+          parked = null;
+        } else if (!joins(trail, p, scale)) {
+          parked = trail;
+          trail = [];
+        }
+      }
+      trail.push(p);
+      // Room for a full window plus one bridged gap; swipeIn does the timing.
+      while (p.t - trail[0].t > cfg.windowMs + cfg.maxGapMs) trail.shift();
     }
 
     function update(gray, tMs, blocked) {
       var out = { event: null, x: null, area: 0, ignored: false };
-      var usable = lastT !== null && tMs > lastT && tMs - lastT <= 500;
+      var usable = lastT !== null && tMs > lastT && tMs - lastT <= cfg.stallMs;
       lastT = tMs;
       // A small (far) hand moves less of the picture. Never raised for a near one.
       var recent = scaleOf(sightings.filter(function (s) { return tMs - s.t <= 1000; }));
       var m = usable ? motion(gray, cfg.minArea * Math.min(1, recent * recent)) : null;
       prev.set(gray);
       if (!m) {
-        trail = [];
+        forget();
         pending = null;
         return out;
       }
       out.x = m.x;
       out.area = m.area;
       out.ignored = m.ignored;
+      if (m.ignored) lastIgnored = tMs;
 
       if (blocked) pending = null;
       if (pending) {
-        var late = owner(pending.path);
+        var late = sureOwner(pending.path);
         if (late || tMs >= pending.until) {
           var dirWas = pending.dir;
           pending = null;
           trail = [];
+          parked = null;
           turn(dirWas, late, tMs, out);
+          if (out.event) forget();
           return out;
         }
       }
 
       if (blocked || tMs < lockUntil) {
-        trail = [];
+        forget();
         return out;
       }
+      rejoined(tMs, out);
+      if (out.event) return out;
       // A frame with no usable movement (still, blurred, flicker) is a gap, not an end.
       if (m.x === null) return out;
-      var last = trail[trail.length - 1];
-      if (last) {
-        var dt = tMs - last.t;
-        if (dt > cfg.maxGapMs ||
-            (dt > cfg.bridgeAfterMs && length(m.x - last.x, m.y - last.y) >
-              cfg.bridgeSpeed * scaleOf(nearPath(trail)) * dt / 1000)) trail = [];
-      }
-      trail.push({ x: m.x, y: m.y, t: tMs });
-      while (tMs - trail[0].t > cfg.windowMs) trail.shift();
+      extend({ x: m.x, y: m.y, t: tMs });
 
-      var dir = direction();
-      if (!dir) return out;
-      var path = trail;
+      var found = swipeIn(trail, 0.03);
+      if (!found) return out;
       trail = [];
+      parked = null;
       lockUntil = tMs + 300; // let the rest of this stroke pass, turned or not
-      var side = owner(path);
-      if (side) turn(dir, side, tMs, out);
-      else pending = { dir: dir, path: path, until: tMs + cfg.waitMs };
+      var side = sureOwner(found.path);
+      if (side) turn(found.dir, side, tMs, out);
+      else pending = { dir: found.dir, path: found.path, until: tMs + cfg.waitMs };
       return out;
     }
 
     return { update: update, see: see };
   }
 
-  root.Gestures = { create: create, createSwipe: createSwipe, isFist: isFist, physicalSide: physicalSide };
+  var TRACK_DEFAULTS = {
+    aspect: 4 / 3,
+    predictMs: 500,        // a hand the model misses is predicted this long, then dropped
+    coastTauMs: 120,       // predicted speed dies away with this time constant ...
+    coastMax: 0.15,        // ... and predicted points never travel farther (frame widths)
+    staleMs: 300,          // no sighting for this long: points count as predicted
+    blendMs: 100,          // a correction is spread over this long (no visible step)
+    returnBlendMs: 200,    // same, when a missed hand comes back
+    minCutoff: 1,          // One Euro filter: cutoff (Hz) for a still hand ...
+    beta: 12,              // ... plus this much per width/s of speed
+    dCutoff: 1,            // cutoff (Hz) for the speed estimate
+    velocityGain: 0.5,     // how fast the predicted speed follows the latest movement
+    stillSpeed: 0.08,      // slower than this (widths/s) is predicted as still
+    joinDist: 0.15,        // a sighting this close to a track's path continues it
+    joinSpeed: 2.5,        // consecutive sightings may be this fast apart (widths/s) ...
+    joinMax: 0.35,         // ... but never farther than this
+    joinReach: 0.3,        // after a miss, the path is followed at most this far
+    flipDist: 0.08,        // a different or unsure label must be this close
+    sideFrames: 3,         // this many sightings in a row change a track's hand
+    minScore: 0.6          // same meaning as in the swipe
+  };
+
+  function createTracker(opts) {
+    var cfg = {}, key;
+    for (key in TRACK_DEFAULTS) cfg[key] = TRACK_DEFAULTS[key];
+    for (key in (opts || {})) if (opts[key] !== undefined) cfg[key] = opts[key];
+
+    var A = cfg.aspect;
+    var tracks = [];       // { id, side, t, missed, points, speed, palm, v, offset, ... }
+    var nextId = 1;
+    var lastSee = null;
+    var lastAt = null;
+
+    function alpha(cutoff, dt) { return 1 / (1 + 1 / (2 * Math.PI * cutoff * dt / 1000)); }
+
+    function copy(lm) {
+      return lm.map(function (p) { return { x: p.x, y: p.y, z: p.z || 0 }; });
+    }
+
+    // Palm centre in raw camera coordinates, both axes in frame-width units.
+    function centre(lm) {
+      var p = palm(lm, A);
+      return { x: 1 - p.x, y: p.y };
+    }
+
+    // How far the predicted hand has moved `age` ms after it was seen. Damped and capped.
+    function coast(track, age) {
+      if (!(age > 0) || length(track.v.x, track.v.y) * 1000 < cfg.stillSpeed) return { x: 0, y: 0 };
+      var reach = cfg.coastTauMs * (1 - Math.exp(-Math.min(age, cfg.predictMs) / cfg.coastTauMs));
+      var x = track.v.x * reach, y = track.v.y * reach, d = length(x, y);
+      if (d > cfg.coastMax) {
+        x *= cfg.coastMax / d;
+        y *= cfg.coastMax / d;
+      }
+      return { x: x, y: y };
+    }
+
+    // The points to draw at time t: prediction plus what is left of the last correction.
+    function shown(track, t) {
+      var move = coast(track, t - track.t);
+      var left = track.offset ? Math.max(0, Math.min(1, 1 - (t - track.from) / track.blend)) : 0;
+      return track.points.map(function (p, i) {
+        var o = left ? track.offset[i] : null;
+        return {
+          x: p.x + move.x + (o ? o.x * left : 0),
+          y: p.y + move.y * A + (o ? o.y * left : 0),
+          z: p.z
+        };
+      });
+    }
+
+    // Missed, or so long unseen that it is out of date.
+    function gone(track, t) { return track.missed || t - track.t > cfg.staleMs; }
+
+    // How badly a sighting fits a track (smaller is better), or null if it cannot be it.
+    function fit(track, s, t) {
+      var dt = t - track.t;
+      var x = track.v.x * dt * 1.5, y = track.v.y * dt * 1.5, reach = length(x, y);
+      if (reach > cfg.joinReach) {
+        x *= cfg.joinReach / reach;
+        y *= cfg.joinReach / reach;
+      }
+      var dx = s.palm.x - track.palm.x, dy = s.palm.y - track.palm.y;
+      var k = x || y ? Math.max(0, Math.min(1, (dx * x + dy * y) / (x * x + y * y))) : 0;
+      var far = length(dx - x * k, dy - y * k);
+      var lapsed = gone(track, t);
+      var gate = lapsed ? cfg.joinDist :
+        Math.min(cfg.joinMax, Math.max(cfg.joinDist, cfg.joinSpeed * dt / 1000));
+      if (far > gate) return null;
+      if (track.side && s.side !== track.side) {
+        // A predicted track is never joined to the other hand. An unsure label must be
+        // very close; so must a flipped one on a hand seen last time.
+        if (lapsed && s.side) return null;
+        if (far > cfg.flipDist) return null;
+        return far + 0.1;
+      }
+      return far;
+    }
+
+    function start(s, t) {
+      return {
+        id: nextId++, side: s.side, other: 0, t: t, missed: false,
+        points: copy(s.lm), palm: s.palm, v: { x: 0, y: 0 },
+        speed: s.lm.map(function () { return { x: 0, y: 0 }; }),
+        offset: null, from: 0, blend: 1
+      };
+    }
+
+    function follow21(track, s, t) {
+      var dt = t - track.t, back = gone(track, t);
+      var before = lastAt === null ? null : shown(track, lastAt);
+      var last = track.palm;
+      if (back) {
+        // The old filter state is out of date: take the sighting as it is.
+        track.points = copy(s.lm);
+        track.speed = s.lm.map(function () { return { x: 0, y: 0 }; });
+      } else {
+        track.points = track.points.map(function (p, i) {
+          var m = s.lm[i], d = track.speed[i];
+          var k = alpha(cfg.dCutoff, dt);
+          d.x += k * ((m.x - p.x) * 1000 / dt - d.x);
+          d.y += k * ((m.y - p.y) / A * 1000 / dt - d.y);
+          var a = alpha(cfg.minCutoff + cfg.beta * length(d.x, d.y), dt);
+          return { x: p.x + a * (m.x - p.x), y: p.y + a * (m.y - p.y), z: p.z + a * ((m.z || 0) - p.z) };
+        });
+      }
+      track.palm = centre(track.points);
+      var gain = back ? 1 : cfg.velocityGain;
+      track.v = {
+        x: track.v.x + gain * ((track.palm.x - last.x) / dt - track.v.x),
+        y: track.v.y + gain * ((track.palm.y - last.y) / dt - track.v.y)
+      };
+      track.t = t;
+      track.missed = false;
+      if (s.side && s.side !== track.side) {
+        if (!track.side || ++track.other >= cfg.sideFrames) {
+          track.side = s.side;
+          track.other = 0;
+        }
+      } else {
+        track.other = 0;
+      }
+      if (!before) return;
+      // Start the drawn points where they are now and ease them onto the new ones.
+      track.offset = null;
+      var now = shown(track, lastAt);
+      track.offset = before.map(function (p, i) { return { x: p.x - now[i].x, y: p.y - now[i].y }; });
+      track.from = lastAt;
+      track.blend = back ? cfg.returnBlendMs : cfg.blendMs;
+    }
+
+    function see(hands, tMs) {
+      if (lastSee !== null && tMs <= lastSee) {
+        tracks = [];
+        lastAt = null;
+      }
+      lastSee = tMs;
+      tracks = tracks.filter(function (k) { return tMs - k.t <= cfg.predictMs; });
+
+      var found = [];
+      (hands || []).forEach(function (hand) {
+        var lm = hand && hand.landmarks;
+        if (!valid(lm)) return;
+        found.push({
+          hand: hand, lm: lm, palm: centre(lm), track: null,
+          side: hand.score >= cfg.minScore ? physicalSide(hand.handedness) : null
+        });
+      });
+
+      // Best pairs first, each sighting and each track used once.
+      var pairs = [];
+      found.forEach(function (s) {
+        tracks.forEach(function (track) {
+          var cost = fit(track, s, tMs);
+          if (cost !== null) pairs.push({ cost: cost, s: s, track: track });
+        });
+      });
+      pairs.sort(function (a, b) { return a.cost - b.cost; });
+      var used = [];
+      pairs.forEach(function (pair) {
+        if (pair.s.track || used.indexOf(pair.track) >= 0) return;
+        pair.s.track = pair.track;
+        used.push(pair.track);
+        follow21(pair.track, pair.s, tMs);
+      });
+
+      // A new track replaces a missed one of the same hand, or in the same place.
+      found.forEach(function (s) {
+        if (s.track) return;
+        tracks = tracks.filter(function (k) {
+          return used.indexOf(k) >= 0 || !((s.side && k.side === s.side) ||
+            length(k.palm.x - s.palm.x, k.palm.y - s.palm.y) <= cfg.joinDist);
+        });
+        s.track = start(s, tMs);
+        tracks.push(s.track);
+        used.push(s.track);
+      });
+      tracks.forEach(function (k) { if (used.indexOf(k) < 0) k.missed = true; });
+
+      var out = found.map(function (s) {
+        return {
+          id: s.track.id, landmarks: copy(s.track.points), raw: s.lm,
+          handedness: s.hand.handedness, score: s.hand.score, predicted: false
+        };
+      });
+      tracks.forEach(function (k) {
+        if (k.missed) out.push(describe(k, copy(k.points), true));
+      });
+      return out;
+    }
+
+    function describe(track, landmarks, predicted) {
+      return {
+        id: track.id, landmarks: landmarks, predicted: predicted, score: 0,
+        handedness: track.side === 'left' ? 'Left' : track.side === 'right' ? 'Right' : null
+      };
+    }
+
+    function at(tMs) {
+      lastAt = tMs;
+      return tracks.filter(function (k) { return tMs - k.t <= cfg.predictMs; }).map(function (k) {
+        return describe(k, shown(k, tMs), k.missed || tMs - k.t > cfg.staleMs);
+      });
+    }
+
+    return { see: see, at: at };
+  }
+
+  root.Gestures = {
+    create: create, createSwipe: createSwipe, createTracker: createTracker,
+    isFist: isFist, physicalSide: physicalSide
+  };
 })(typeof window !== 'undefined' ? window : globalThis);
 
 </script>
@@ -718,6 +1102,7 @@
  *       coordinates, 0..1. handedness is the model's own 'Left' / 'Right' label (or null),
  *       NOT yet corrected for the unmirrored image; Gestures.physicalSide does that.
  *   onImage(video, tMs): every new camera image, at camera rate, even while the model is busy
+ *   onTick(tMs): every display frame, same clock (for drawing the tracked points)
  *   onError(message): fatal. Tracking has stopped and no more frames arrive.
  *
  * There is deliberately no fallback: without landmarks nothing is reported.
@@ -757,7 +1142,11 @@
         {
           baseOptions: { modelAssetBuffer: bytes(assets.model), delegate: 'CPU' },
           runningMode: 'VIDEO',
-          numHands: 2
+          numHands: 2,
+          // MediaPipe's default for all three is 0.5. Lower loses a blurred hand less.
+          minHandDetectionConfidence: 0.35,
+          minHandPresenceConfidence: 0.3,
+          minTrackingConfidence: 0.3
         }
       );
     }
@@ -796,7 +1185,7 @@
     return reasons[err && err.name] || 'Camera failed: ' + ((err && (err.message || err.name)) || err);
   }
 
-  function start({ video, assets, onReady, onImage, onFrame, onError }) {
+  function start({ video, assets, onReady, onImage, onTick, onFrame, onError }) {
     let thread, stream, timer, raf, scriptURL;
     let stopped = false, ready = false, busy = false, lastVideoTime = -1, lastImageTime = -1, lastResult = 0, lastTick = 0;
 
@@ -831,6 +1220,7 @@
         lastImageTime = video.currentTime;
         onImage(video, now);
       }
+      onTick(now);
       if (busy || video.currentTime === lastVideoTime) return;
       busy = true;
       lastVideoTime = video.currentTime;
@@ -915,7 +1305,7 @@
   const MOTION_WIDTH = 80;
   const small = document.createElement('canvas');
   const smallContext = small.getContext('2d', { willReadFrequently: true });
-  let swipe = null, gray = null, grabbing = false, turnShownUntil = 0, flashTimer = 0;
+  let swipe = null, track = null, gray = null, grabbing = false, turnShownUntil = 0, flashTimer = 0;
 
   function resetSwipe() {
     small.width = MOTION_WIDTH;
@@ -964,10 +1354,12 @@
     showPage();
   }
 
+  // Predicted hands (the model has lost them) are drawn fainter.
   function drawDots(hands) {
     const ctx = dots.getContext('2d');
     ctx.clearRect(0, 0, dots.width, dots.height);
-    for (const { landmarks } of hands) {
+    for (const { landmarks, predicted } of hands) {
+      ctx.globalAlpha = predicted ? 0.35 : 1;
       ctx.fillStyle = window.Gestures.isFist(landmarks, aspect) ? '#ff8c42' : '#4dff9a';
       for (const p of landmarks) {
         ctx.beginPath();
@@ -996,22 +1388,28 @@
   // Shown with gestures on or off, so the labelling can be checked before use.
   function showSides(hands) {
     const names = hands.map((hand) => {
-      const side = hand.score >= 0.7 ? window.Gestures.physicalSide(hand.handedness) : null;
+      const side = hand.score >= 0.6 ? window.Gestures.physicalSide(hand.handedness) : null;
       return side ? side.toUpperCase() : 'unknown';
     });
     $('side').textContent = names.join(' + ') || 'none';
   }
 
+  // The "Hand seen" line and glove test report the model itself, so they get its own hands.
   function onFrame({ hands, tMs }) {
-    swipe.see(hands, tMs);
+    const tracked = track.see(hands, tMs);
+    swipe.see(tracked, tMs);
     showSides(hands);
-    drawDots(hands);
     readout(hands, tMs);
     if (!armed) return;
-    const out = gestures.update(hands, tMs);
+    const out = gestures.update(tracked, tMs);
     grabbing = out.grabbing;
     out.events.forEach(apply);
     if (performance.now() >= turnShownUntil) $('state').textContent = out.state;
+  }
+
+  // Every display frame, so the dots move between model results.
+  function onTick(tMs) {
+    drawDots(track.at(tMs));
   }
 
   function onImage(source, tMs) {
@@ -1039,6 +1437,7 @@
     dots.height = video.videoHeight;
     $('preview').style.aspectRatio = String(aspect);
     toggle.disabled = false;
+    track = window.Gestures.createTracker({ aspect });
     setArmed(armed);
   }
 
@@ -1083,7 +1482,7 @@
       assets[name] = node.textContent.trim();
       node.remove();
     }
-    window.HandTracker.start({ video, assets, onReady, onImage, onFrame, onError });
+    window.HandTracker.start({ video, assets, onReady, onImage, onTick, onFrame, onError });
   }
 
   start();
