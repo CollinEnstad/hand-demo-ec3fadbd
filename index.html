@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval' blob:; worker-src blob:; connect-src blob:; style-src 'unsafe-inline'; img-src data: blob:; media-src blob:; base-uri 'none'; form-action 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Welder hand control (proof of concept)</title>
+<title>Weldy Hands (proof of concept)</title>
 <style>
   * { box-sizing: border-box; }
   html, body { margin: 0; height: 100%; overflow: hidden; background: #14181d; color: #eef2f6; font-family: system-ui, "Segoe UI", sans-serif; }
@@ -14,18 +14,29 @@
   #page { top: 12px; right: 12px; font-size: clamp(24px, 3.5vw, 48px); font-weight: 700; }
   #readout { bottom: 12px; left: 12px; font-size: 20px; line-height: 1.5; font-variant-numeric: tabular-nums; }
   #seen { font-size: 28px; }
+  .key.clear { color: #4dff9a; }
+  .key.unsure { color: #ff8c42; }
+  .key.predicted { color: #c8d0d8; opacity: .45; }
   #seen strong { color: #4dff9a; }
   #readout b { display: inline-block; min-width: 3.5em; text-align: right; }
   #buttons { position: fixed; bottom: 12px; left: 50%; transform: translateX(-50%); display: flex; gap: 10px; }
   button { font: inherit; font-size: 22px; font-weight: 700; padding: 14px 22px; border: 0; border-radius: 10px; background: #3a4552; color: #fff; cursor: pointer; }
-  #toggle[aria-pressed="true"] { background: #1f8a4c; }
+  /* Above the camera preview and the error box, so the settings can always be reached. */
+  #buttons { z-index: 1; }
+  #settings { position: relative; }
+  #settings summary { font-size: 22px; font-weight: 700; padding: 14px 22px; border-radius: 10px; background: #3a4552; color: #fff; cursor: pointer; text-align: center; list-style: none; }
+  #settings summary::-webkit-details-marker { display: none; }
+  #settings[open] summary { background: #546272; }
+  #menu { position: absolute; bottom: calc(100% + 8px); left: 0; width: max-content; background: #222a33; border: 2px solid #546272; border-radius: 10px; }
+  #menu label { display: flex; align-items: center; gap: 12px; padding: 14px 18px; font-size: 22px; font-weight: 700; cursor: pointer; }
+  #gestures { width: 28px; height: 28px; margin: 0; accent-color: #1f8a4c; cursor: pointer; }
   #preview { position: fixed; bottom: 12px; right: 12px; width: min(320px, 28vw); aspect-ratio: 4 / 3; background: #000; border-radius: 10px; overflow: hidden; transform: scaleX(-1); }
   #preview video, #preview canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
   #motion { position: absolute; left: 0; right: 0; bottom: 0; height: 14px; background: rgba(8, 10, 13, .7); }
   #motion.ignored { background: #8d1f1f; }
   #motion i { position: absolute; top: 1px; width: 12px; height: 12px; margin-left: -6px; border-radius: 6px; background: #4dff9a; }
   #motion i[hidden] { display: none; }
-  #flash { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; border: 16px solid #4dff9a; background: rgba(77, 255, 154, .22); font-size: clamp(48px, 11vw, 160px); font-weight: 800; text-shadow: 0 2px 12px #000; pointer-events: none; opacity: 0; transition: opacity .35s; }
+  #flash { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; border: 16px solid #4dff9a; background: rgba(77, 255, 154, .22); font-size: clamp(48px, 11vw, 160px); font-weight: 800; text-shadow: 0 2px 12px #000; pointer-events: none; opacity: 0; transition: opacity .35s; z-index: 2; }
   #flash.on { opacity: 1; transition: none; }
   #error { position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%); width: min(720px, 90vw); background: #8d1f1f; border-radius: 12px; padding: 24px; font-size: 26px; font-weight: 700; }
   #error[hidden] { display: none; }
@@ -35,24 +46,31 @@
   @media (max-width: 900px) { #buttons { bottom: auto; top: 45%; left: 12px; transform: none; flex-direction: column; } }
   /* Narrow screens: the hint ends above the buttons (top: 45%) and grows upward. */
   @media (max-width: 900px) { #hint { bottom: calc(55% + 12px); left: 12px; right: 12px; transform: none; width: auto; max-width: none; font-size: 16px; } }
+  @media (max-width: 900px) { #error { top: auto; bottom: calc(55% + 12px); transform: translateX(-50%); padding: 16px; font-size: 18px; } }
 </style>
 </head>
 <body>
 <canvas id="view"></canvas>
 <div id="state" class="box" role="status">Starting camera and hand model…</div>
 <div id="page" class="box">Page –</div>
-<div id="hint" class="box">Next page: swipe your RIGHT hand fast to your left. Back: swipe your LEFT hand fast to your right.</div>
+<div id="hint" class="box">CLOSED hand grabs: one turns the view, two pan and zoom. Open to let go. OPEN RIGHT hand swipe left: next. OPEN LEFT hand swipe right: back.<br><span class="key clear">●</span> clear <span class="key unsure">●</span> unsure <span class="key predicted">●</span> predicted (not seen)</div>
 <div id="readout" class="box">
   <div id="seen">Hand seen: <strong id="side">–</strong></div>
   Glove test, last 10 s<br>
   1 hand <b id="one">–</b><br>
   2 hands <b id="two">–</b><br>
-  Fist <b id="fist">–</b><br>
+  Closed (grab) <b id="closed">–</b><br>
+  Open (swipe) <b id="open">–</b><br>
+  Clear dots <b id="clear">–</b><br>
+  Unsure dots <b id="unsure">–</b><br>
   <small id="frames">no frames yet</small>
 </div>
 <div id="buttons">
-  <button id="toggle" type="button" aria-pressed="false">Gestures: OFF</button>
   <button id="reset" type="button">Reset view</button>
+  <details id="settings">
+    <summary>Settings</summary>
+    <div id="menu"><label><input id="gestures" type="checkbox" role="switch" autocomplete="off" checked> Hand gestures</label></div>
+  </details>
 </div>
 <div id="preview"><video id="video" playsinline muted></video><canvas id="dots"></canvas><div id="motion" title="Where movement is seen"><i hidden></i></div></div>
 <div id="flash" aria-hidden="true"></div>
@@ -76,19 +94,32 @@
 <script>/* gestures.js */
 /*
  * Big-movement hand gestures for a 3D viewer (welding gloves). Proof of concept.
+ * A closed hand grabs the view; an open hand swipes pages.
  *
- * Fists (from hand landmarks):
+ * Closed hands move the view (from hand landmarks):
  *   var g = window.Gestures.create(opts);
- *   var out = g.update(hands, tMs);  // -> { events: [...], state: 'text', grabbing }
+ *   var out = g.update(hands, tMs);  // -> { events: [...], state: 'text', blockSwipe, controlling }
+ *     // controlling: ids (from the tracker) of the hands that are controlling the view
+ *     // blockSwipe: a grab is active
  *
  * hands: [{ landmarks: [21 x {x,y,z}] }], MediaPipe normalized, raw UNMIRRORED image.
  *
- * Events (all movement is incremental; apply each one once):
- *   rotate {dx,dy}  one fist
- *   pan    {dx,dy}  two fists, midpoint
- *   zoom   {factor} two fists, separation (>1 = hands moved apart = zoom in)
+ * Events (all movement is incremental; apply each one once, in order):
+ *   rotate {dx,dy}  one hand
+ *   pan    {dx,dy}  two hands, midpoint
+ *   zoom   {factor} two hands, separation (>1 = hands moved apart = zoom in)
  * dx, dy are fractions of the frame WIDTH as the user sees themselves (mirrored):
  * +dx = the user's right, +dy = down.
+ * Only a really seen CLOSED hand controls. A grab starts after it has been seen for
+ * enterFrames results and confirmMs, staying within startRadius. Opening the hand lets go
+ * and the view stays; closing again grabs from there, with no jump. A one-result move over
+ * jumpLimit is a glitch and moves nothing. A predicted hand never starts, changes or moves
+ * anything.
+ *
+ * Closed or open: handOpenness() is how far the fingertips reach (the middle two of the
+ * four fingers, tip to wrist over middle joint to wrist; thumb ignored). At openAt or more
+ * a hand is open, at closedAt or less closed, and between them it stays what it was (a
+ * new hand: closed). The tracker keeps this per hand as `closed`.
  *
  * Page swipe (camera motion for the stroke, hand model for which hand it was):
  *   var m = window.Gestures.createSwipe({ width: 80, height: 60 });
@@ -96,11 +127,11 @@
  *     // hands: [{ landmarks, handedness: 'Left'|'Right', score }] straight from the model
  *   var out = m.update(gray, tMs, blocked);   // every camera image, same clock
  *   // gray: width x height brightness bytes of the raw UNMIRRORED image
- *   // blocked: true while a fist grab is active
+ *   // blocked: true to ignore swipes (update().blockSwipe of the view control)
  *   // -> { event: null | {type:'next'|'prev'}, x, area, ignored }
- * Only the physical RIGHT hand swiping to the user's left = next, and only the physical
- * LEFT hand swiping to the user's right = prev. Anything else, or an unknown hand, is
- * nothing.
+ * Only an OPEN physical RIGHT hand swiping fast to the user's left = next, and only an open
+ * LEFT hand swiping fast to the user's right = prev. A closed hand turns nothing. A stroke averaging under swipeMinSpeed
+ * is nothing, and so is the other hand or an unknown one.
  * A hand lost for up to maxGapMs is bridged: its position is predicted from its recent
  * velocity and it is re-joined if it reappears near that path. The prediction is only a
  * gate; it never counts as travel. Travel needed follows the apparent size of the hand
@@ -110,11 +141,17 @@
  * Landmark track (all 21 points, one track per hand; fills short misses, smooths jitter):
  *   var k = window.Gestures.createTracker(opts);
  *   var tracked = k.see(hands, tMs);  // every model result, same hands and clock as above
- *     // -> [{ id, landmarks, raw, handedness, score, predicted }]; feed this to update()
- *     //    and see(). predicted: the model missed this hand; landmarks are held still.
+ *     // -> [{ id, landmarks, raw, handedness, score, predicted, quality, closed }]; feed this to
+ *     //    update() and see(). predicted: the model missed this hand; landmarks are held still.
+ *     //    closed: grabbing shape (see above), kept while predicted.
  *   var dots = k.at(tMs);             // every camera / display frame
- *     // -> [{ id, landmarks, handedness, predicted }]; moving points, for drawing only
- * A predicted hand can only hold a fist grab still. It never moves the view or turns a page.
+ *     // -> [{ id, landmarks, handedness, predicted, quality, closed }]; moving points, for drawing only
+ * quality, one per hand (the model gives no per-point confidence):
+ *   'predicted'  the model does not see the hand now
+ *   'unsure'     handedness score under clearScore or no label, fewer than clearSightings
+ *                sightings in a row, a miss within missMs, or palm jitter over jitterMax
+ *   'clear'      none of the above
+ * A predicted hand never moves the view or turns a page.
  *
  * Camera view only. Never connect these events to equipment.
  */
@@ -123,17 +160,18 @@
 
   var DEFAULTS = {
     aspect: 4 / 3,         // camera width / height
-    enterFrames: 3,        // frames a fist count must hold before a grab starts or changes
-    leaveFrames: 3,        // frames before a grab ends
-    deadZone: 0.02,        // slack around the grab point, fraction of width
+    enterFrames: 3,        // frames a hand count must hold before control starts or changes
+    confirmMs: 200,        // ... and, to start or add a hand, this long ...
+    startRadius: 0.05,     // ... with each palm staying this close (fraction of width)
+    leaveFrames: 3,        // frames before control ends
+    deadZone: 0.02,        // slack around the start point, fraction of width
     zoomDeadZone: 0.025,   // slack on hand separation
-    minSeparation: 0.08,   // closer than this, two "fists" are too close to zoom with
-    jumpLimit: 0.25,       // a one-frame move larger than this is a tracking glitch
-    maxGapMs: 250          // longer stall between frames: take a new grab point
+    minSeparation: 0.08,   // closer than this, two hands are too close to zoom with
+    maxGapMs: 250,         // longer stall between frames: take a new start point
+    jumpLimit: 0.25        // a one-result move larger than this is a tracking glitch
   };
 
   var PALM = [0, 5, 9, 13, 17];
-  var FINGERS = [[6, 8], [10, 12], [14, 16], [18, 20]]; // [middle joint, tip]
 
   function valid(lm) {
     if (!lm || lm.length < 21) return false;
@@ -148,18 +186,33 @@
     return Math.sqrt(dx * dx + dy * dy + dz * dz);
   }
 
-  // Fist: at least 3 of the 4 fingertips are no farther from the wrist than their
-  // middle joint. Thumb is ignored and one stiff glove finger is allowed.
-  function isFist(landmarks, aspect) {
-    if (!valid(landmarks)) return false;
-    var a = typeof aspect === 'number' && aspect > 0 ? aspect : DEFAULTS.aspect;
-    var folded = 0;
-    for (var i = 0; i < FINGERS.length; i++) {
-      var joint = dist3(landmarks[FINGERS[i][0]], landmarks[0], a);
-      var tip = dist3(landmarks[FINGERS[i][1]], landmarks[0], a);
-      if (tip < joint * 1.05) folded++;
-    }
-    return folded >= 3;
+  var FINGERS = [[6, 8], [10, 12], [14, 16], [18, 20]]; // [middle joint, tip]
+  var SHAPE = {
+    openAt: 1.25,          // openness at or above this is an open hand (straight is about 1.35)
+    closedAt: 1.18         // ... at or below this is closed; between, the hand keeps its shape
+  };
+
+  // How far the fingertips reach: tip-to-wrist over middle-joint-to-wrist, averaged over
+  // the middle two of the four fingers, so that one stiff or misread finger does not decide.
+  function handOpenness(lm, aspect) {
+    var r = FINGERS.map(function (f) {
+      var joint = dist3(lm[f[0]], lm[0], aspect);
+      return joint > 0 ? dist3(lm[f[1]], lm[0], aspect) / joint : 0;
+    }).sort(function (a, b) { return a - b; });
+    return (r[1] + r[2]) / 2;
+  }
+
+  // wasClosed: this hand's last answer, or undefined for a new hand.
+  function isClosed(lm, aspect, wasClosed) {
+    var open = handOpenness(lm, aspect);
+    if (open >= SHAPE.openAt) return false;
+    if (open <= SHAPE.closedAt) return true;
+    return wasClosed === undefined ? true : wasClosed;
+  }
+
+  // The tracker's answer for this hand, or one made from its points alone.
+  function closedHand(hand, lm, aspect) {
+    return typeof hand.closed === 'boolean' ? hand.closed : isClosed(lm, aspect);
   }
 
   // Palm centre in user (mirrored) coordinates, both axes in frame-width units.
@@ -196,65 +249,86 @@
     for (key in DEFAULTS) cfg[key] = DEFAULTS[key];
     for (key in (opts || {})) if (opts[key] !== undefined) cfg[key] = opts[key];
 
-    var mode = 0;            // fists in the active grab: 0, 1 or 2
-    var pending = null;      // { count, frames } waiting out the hysteresis
-    var grab = null;         // { raw, held, sepRaw, sepHeld }
-    var lost = false;        // a two-fist grab lost a hand
-    var frozen = false;      // a grab held still while the model misses a hand
-    var emptyFrames = 0;     // frames with no fist while lost
+    var mode = 0;            // closed hands in control: 0, 1 or 2
+    var pending = null;      // { count, frames, since, points, key } waiting to be confirmed
+    var ref = null;          // { raw, sepRaw, held, sepHeld, ids } movement is measured from
+    var frozen = false;      // held still while the model misses a hand
     var lastT = null;
 
-    function measure(fists) {
-      // key: which tracked hands these are (empty without a tracker).
-      var key = fists.map(function (f) { return f.id; }).sort().join();
-      if (fists.length === 1) return { p: fists[0].p, sep: 0, key: key };
-      var a = fists[0].p, b = fists[1].p;
+    function keyOf(hands) {
+      // Which tracked hands these are (empty without a tracker).
+      return hands.map(function (h) { return h.id; }).sort().join();
+    }
+
+    function points(hands) { return hands.map(function (h) { return h.p; }); }
+
+    // Is any of these hands away from all of the earlier positions?
+    function moved(hands, from) {
+      return hands.some(function (h) {
+        return from.every(function (p) { return length(h.p.x - p.x, h.p.y - p.y) > cfg.startRadius; });
+      });
+    }
+
+    function measure(hands) {
+      if (hands.length === 1) return { p: hands[0].p, sep: 0, hands: hands };
+      var a = hands[0].p, b = hands[1].p;
       return {
-        key: key,
+        hands: hands,
         p: { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 },
         sep: length(a.x - b.x, a.y - b.y)
       };
     }
 
     function anchor(m) {
-      var sep = Math.max(m.sep, cfg.minSeparation);
-      grab = { raw: m.p, held: m.p, sepRaw: sep, sepHeld: sep, key: m.key };
+      ref = {
+        raw: m.p, sepRaw: Math.max(m.sep, cfg.minSeparation),
+        held: m.p, sepHeld: Math.max(m.sep, cfg.minSeparation),
+        ids: m.hands.map(function (h) { return h.id; })
+      };
+    }
+
+    // Drop control: it has to be confirmed again.
+    function release() {
+      mode = 0;
+      ref = null;
+      pending = null;
+      frozen = false;
     }
 
     function move(m, events) {
       var sep = Math.max(m.sep, cfg.minSeparation);
-      if (m.key !== grab.key || // a different hand: never carry the grab across to it
-          length(m.p.x - grab.raw.x, m.p.y - grab.raw.y) > cfg.jumpLimit ||
-          (mode === 2 && Math.abs(sep - grab.sepRaw) > cfg.jumpLimit)) {
+      if (length(m.p.x - ref.raw.x, m.p.y - ref.raw.y) > cfg.jumpLimit ||
+          (mode === 2 && Math.abs(sep - ref.sepRaw) > cfg.jumpLimit)) {
         anchor(m);
         return;
       }
-      grab.raw = m.p;
-      grab.sepRaw = sep;
+      ref.raw = m.p;
+      ref.sepRaw = sep;
 
-      var held = follow(grab.held, m.p, cfg.deadZone);
-      var dx = held.x - grab.held.x, dy = held.y - grab.held.y;
-      grab.held = held;
+      var held = follow(ref.held, m.p, cfg.deadZone);
+      var dx = held.x - ref.held.x, dy = held.y - ref.held.y;
+      ref.held = held;
       if (dx || dy) events.push({ type: mode === 1 ? 'rotate' : 'pan', dx: dx, dy: dy });
 
       if (mode === 2) {
-        var diff = sep - grab.sepHeld;
+        var diff = sep - ref.sepHeld;
         if (Math.abs(diff) > cfg.zoomDeadZone + 1e-9) { // ignore float residue
           var next = sep - (diff > 0 ? 1 : -1) * cfg.zoomDeadZone;
-          events.push({ type: 'zoom', factor: next / grab.sepHeld });
-          grab.sepHeld = next;
+          events.push({ type: 'zoom', factor: next / ref.sepHeld });
+          ref.sepHeld = next;
         }
       }
     }
 
-    function grabStep(fists, seen, gap, events) {
-      var count = fists.length;
+    // hands: the closed hands the model really sees, at most two.
+    function step(hands, gap, tMs, events) {
+      var count = hands.length;
+      if (gap) pending = null; // a confirmation never spans a stall
 
-      // Losing sight of one of two fists must not turn pan/zoom into rotate.
-      if (lost) {
-        emptyFrames = count === 0 ? emptyFrames + 1 : 0;
-        if (count === 1 || (count === 0 && emptyFrames < cfg.leaveFrames)) return;
-        lost = false;
+      // A different hand, in the same number or fewer: never hand control to it, also after
+      // empty frames. Confirm it like a new one. (More hands are confirmed below anyway.)
+      if (ref && count <= mode && hands.some(function (h) { return ref.ids.indexOf(h.id) < 0; })) {
+        return release();
       }
 
       if (count === mode) {
@@ -262,36 +336,33 @@
         frozen = false;
         pending = null;
         if (!mode) return;
-        if (resumed || !grab) anchor(measure(fists));
-        else move(measure(fists), events);
+        if (resumed || !ref) anchor(measure(hands));
+        else move(measure(hands), events);
         return;
       }
 
-      // Count differs from the active grab: freeze until it is stable.
-      if (!pending || pending.count !== count) pending = { count: count, frames: 0 };
+      // Count differs from the hands in control: freeze until it is stable.
+      var rising = count > mode, key = keyOf(hands);
+      if (!pending || pending.count !== count ||
+          (rising && (pending.key !== key || moved(hands, pending.points)))) {
+        pending = { count: count, frames: 0, since: tMs, points: points(hands), key: key };
+      }
       pending.frames++;
       var need = count === 0 ? cfg.leaveFrames : cfg.enterFrames;
-      if (pending.frames < need) return;
+      if (pending.frames < need || (rising && tMs - pending.since < cfg.confirmMs)) return;
 
       pending = null;
       frozen = false;
-      if (mode === 2 && count === 1 && seen < 2) {
-        mode = 0;
-        grab = null;
-        lost = true;
-        emptyFrames = 0;
-        return;
-      }
       mode = count;
-      grab = null;
-      if (mode) anchor(measure(fists));
+      ref = null;
+      if (mode) anchor(measure(hands));
     }
 
     function describe(seen) {
-      if (lost) return 'Paused: lost a hand. Open your fist.';
       if ((pending || frozen) && mode) return 'Holding';
       if (mode === 1) return 'Rotate';
       if (mode === 2) return 'Pan / zoom';
+      if (pending && pending.count) return 'Hold still';
       return seen ? 'Ready' : 'No hands';
     }
 
@@ -300,28 +371,32 @@
       var gap = lastT !== null && (tMs - lastT > cfg.maxGapMs || tMs < lastT);
       lastT = tMs;
 
-      var fists = [], seen = 0, missed = 0; // missed: fists that are only predicted
+      var closed = [], seen = 0, missed = 0; // missed: closed hands only predicted
       (hands || []).forEach(function (hand) {
         var lm = hand && hand.landmarks;
         if (!valid(lm)) return;
+        var grip = closedHand(hand, lm, cfg.aspect);
         if (hand.predicted) {
-          if (isFist(lm, cfg.aspect)) missed++;
+          if (grip) missed++;
           return;
         }
         seen++;
-        if (isFist(lm, cfg.aspect)) fists.push({ p: palm(lm, cfg.aspect), id: hand.id });
+        if (grip) closed.push({ p: palm(lm, cfg.aspect), id: hand.id });
       });
-      fists = fists.slice(0, 2);
+      closed = closed.slice(0, 2);
 
       // A short miss keeps the grab, held still. A predicted hand never starts, adds to
       // or moves one.
-      if (!lost && fists.length < mode && fists.length + missed >= mode) {
+      if (closed.length < mode && closed.length + missed >= mode) {
         frozen = true;
         pending = null;
       } else {
-        grabStep(fists, seen, gap, events);
+        step(closed, gap, tMs, events);
       }
-      return { events: events, state: describe(seen), grabbing: mode !== 0 || lost };
+      return {
+        events: events, state: describe(seen), blockSwipe: mode !== 0,
+        controlling: !ref || !mode || frozen ? [] : ref.ids.filter(function (id) { return id !== undefined; })
+      };
     }
 
     return { update: update };
@@ -336,6 +411,7 @@
     maxCells: 0.75,        // same, when movement is spread over this share of an 8 x 6 grid
     maxShift: 30,          // same, when the typical pixel changed this much
     travel: 0.25,          // sideways travel that fires, fraction of width
+    swipeMinSpeed: 0.58,    // ... averaging at least this (widths/s), near or far
     windowMs: 400,         // ... within this time (longer only across a dropout, see next)
     bridgeMinSpeed: 0.6,   // across a dropout, the whole stroke must average this (widths/s)
     slope: 0.7,            // |dy| must be under this share of |dx|
@@ -379,7 +455,7 @@
     var lockUntil = -Infinity;
     var lastTurn = -Infinity;
     var lastDir = 0;         // +1 = next, -1 = prev
-    var sightings = [];      // { t, side, x, y, size } from the hand model, user view
+    var sightings = [];      // { t, side, closed, x, y, size } from the model, user view
     var pending = null;      // a stroke still waiting to learn which hand made it
     var parked = null;       // trail set aside because the latest movement did not fit it
     var tracks = { left: [], right: [] }; // where the model saw each hand, for re-joining
@@ -437,14 +513,17 @@
         if (!side || !valid(lm)) return;
         var p = palm(lm, W / H);
         var size = dist3(lm[0], lm[9], W / H);
-        sightings.push({ t: tMs, side: side, x: p.x, y: p.y, size: size });
-        now[side].push({ t: tMs, x: p.x, y: p.y });
+        var closed = closedHand(hand, lm, W / H);
+        sightings.push({ t: tMs, side: side, closed: closed, x: p.x, y: p.y, size: size });
+        now[side].push({ t: tMs, x: p.x, y: p.y, closed: closed });
       });
       ['left', 'right'].forEach(function (side) {
         var found = now[side], track = tracks[side];
         if (!found.length || tMs < lockUntil) return;
         // Two hands with one label: no telling which is which.
         if (found.length > 1) { tracks[side] = []; return; }
+        // A closed hand is grabbing, not swiping.
+        if (found[0].closed) { tracks[side] = []; return; }
         var scale = scaleOf(sightings.filter(function (s) { return s.side === side; }));
         if (track.length && !joins(track, found[0], scale, true)) track = tracks[side] = [];
         track.push(found[0]);
@@ -499,10 +578,18 @@
       return length(s.x - at.x, s.y - at.y) <= cfg.joinDist ? before.side : s.side;
     }
 
-    // Which hand made this stroke: 'left', 'right', or null if unknown or mixed.
+    // Which open hand made this stroke: 'left', 'right', or null if closed, unknown or mixed.
+    // Shape is judged during the stroke (or, not seen then, from the last sighting before),
+    // so a grab that was let go just before a swipe does not count against it.
     function owner(path) {
       var left = 0, right = 0, latest = null;
-      nearPath(path).forEach(function (s) {
+      var near = nearPath(path);
+      var during = near.filter(function (s) { return s.t >= path[0].t; });
+      if (!during.length) during = near.slice(-1);
+      var shut = during.filter(function (s) { return s.closed; }).length;
+      if (shut > during.length * (1 - cfg.majority)) return null;
+      near.forEach(function (s) {
+        if (s.closed) return;
         var side = steadySide(s);
         if (side === 'left') left++;
         else right++;
@@ -521,12 +608,12 @@
       for (var i = path.length - 1; i > 0; i--) {
         if (path[i].t - path[i - 1].t <= cfg.confirmAfterMs) continue;
         var back = path[i].t;
-        return nearPath(path).some(function (s) { return s.t >= back && steadySide(s) === side; });
+        return nearPath(path).some(function (s) { return s.t >= back && !s.closed && steadySide(s) === side; });
       }
       return true;
     }
 
-    // owner(), or null while a long gap is still unconfirmed.
+    // owner() of a stroke, or null while a long gap is still unconfirmed.
     function sureOwner(path) {
       var side = owner(path);
       return side && confirmed(path, side) ? side : null;
@@ -594,7 +681,8 @@
           if (list[i + 1].t - list[i].t > cfg.bridgeAfterMs) dropout = true;
           var dx = (end.x - list[i].x) * sign, ms = end.t - list[i].t;
           // The window must not cancel a bridged swipe, but a slow drift is still no swipe.
-          var quick = ms <= cfg.windowMs || (dropout && dx * 1000 >= cfg.bridgeMinSpeed * scale * ms);
+          var quick = (ms <= cfg.windowMs || (dropout && dx * 1000 >= cfg.bridgeMinSpeed * scale * ms)) &&
+            dx * 1000 >= cfg.swipeMinSpeed * ms;
           // Three sightings and two real steps: one jump between two things is not a swipe.
           if (quick && list.length - i >= 3 && steps >= 2 && dx >= cfg.travel * scale &&
               Math.abs(end.y - list[i].y) < dx * cfg.slope) {
@@ -701,23 +789,30 @@
   var TRACK_DEFAULTS = {
     aspect: 4 / 3,
     predictMs: 500,        // a hand the model misses is predicted this long, then dropped
-    coastTauMs: 120,       // predicted speed dies away with this time constant ...
-    coastMax: 0.15,        // ... and predicted points never travel farther (frame widths)
+    velocityMs: 200,       // speed and direction are fitted to the sightings this recent ...
+    velocitySamples: 3,    // ... and to at least this many; with fewer, nothing is predicted
+    coastHoldMs: 200,      // predicted points keep that velocity this long, then it ...
+    coastTauMs: 60,        // ... dies away with this time constant ...
+    coastMax: 0.5,         // ... and they never travel farther (frame widths)
     staleMs: 300,          // no sighting for this long: points count as predicted
     blendMs: 100,          // a correction is spread over this long (no visible step)
     returnBlendMs: 200,    // same, when a missed hand comes back
     minCutoff: 1,          // One Euro filter: cutoff (Hz) for a still hand ...
     beta: 12,              // ... plus this much per width/s of speed
     dCutoff: 1,            // cutoff (Hz) for the speed estimate
-    velocityGain: 0.5,     // how fast the predicted speed follows the latest movement
     stillSpeed: 0.08,      // slower than this (widths/s) is predicted as still
     joinDist: 0.15,        // a sighting this close to a track's path continues it
     joinSpeed: 2.5,        // consecutive sightings may be this fast apart (widths/s) ...
     joinMax: 0.35,         // ... but never farther than this
-    joinReach: 0.3,        // after a miss, the path is followed at most this far
+    joinReach: 0.3,        // the path ahead of a hand seen last time, or for an unsure label
     flipDist: 0.08,        // a different or unsure label must be this close
     sideFrames: 3,         // this many sightings in a row change a track's hand
-    minScore: 0.6          // same meaning as in the swipe
+    minScore: 0.6,         // same meaning as in the swipe
+    clearScore: 0.85,      // handedness score needed to be 'clear'
+    clearSightings: 3,     // ... and this many sightings in a row ...
+    missMs: 600,           // ... with no miss this recent ...
+    jitterMax: 0.08,       // ... and palm jitter under this share of the hand size:
+    jitterSamples: 6       // median of this many departures from steady movement
   };
 
   function createTracker(opts) {
@@ -743,16 +838,33 @@
       return { x: 1 - p.x, y: p.y };
     }
 
+    // (x, y), shortened to at most `most` long.
+    function limit(x, y, most) {
+      var d = length(x, y);
+      return d > most ? { x: x * most / d, y: y * most / d } : { x: x, y: y };
+    }
+
+    // Velocity (widths per ms): least-squares line through the recent raw sightings, so
+    // that one noisy pair does not set the direction.
+    function fitVelocity(path) {
+      var n = path.length, t = 0, x = 0, y = 0, tt = 0, tx = 0, ty = 0;
+      path.forEach(function (p) { t += p.t / n; x += p.x / n; y += p.y / n; });
+      path.forEach(function (p) {
+        tt += (p.t - t) * (p.t - t);
+        tx += (p.t - t) * (p.x - x);
+        ty += (p.t - t) * (p.y - y);
+      });
+      return tt > 0 ? { x: tx / tt, y: ty / tt } : { x: 0, y: 0 };
+    }
+
     // How far the predicted hand has moved `age` ms after it was seen. Damped and capped.
     function coast(track, age) {
-      if (!(age > 0) || length(track.v.x, track.v.y) * 1000 < cfg.stillSpeed) return { x: 0, y: 0 };
-      var reach = cfg.coastTauMs * (1 - Math.exp(-Math.min(age, cfg.predictMs) / cfg.coastTauMs));
-      var x = track.v.x * reach, y = track.v.y * reach, d = length(x, y);
-      if (d > cfg.coastMax) {
-        x *= cfg.coastMax / d;
-        y *= cfg.coastMax / d;
-      }
-      return { x: x, y: y };
+      if (!(age > 0) || track.path.length < cfg.velocitySamples ||
+          length(track.v.x, track.v.y) * 1000 < cfg.stillSpeed) return { x: 0, y: 0 };
+      var a = Math.min(age, cfg.predictMs);
+      var reach = Math.min(a, cfg.coastHoldMs) +
+        cfg.coastTauMs * (1 - Math.exp(-Math.max(0, a - cfg.coastHoldMs) / cfg.coastTauMs));
+      return limit(track.v.x * reach, track.v.y * reach, cfg.coastMax);
     }
 
     // The points to draw at time t: prediction plus what is left of the last correction.
@@ -774,16 +886,15 @@
 
     // How badly a sighting fits a track (smaller is better), or null if it cannot be it.
     function fit(track, s, t) {
-      var dt = t - track.t;
-      var x = track.v.x * dt * 1.5, y = track.v.y * dt * 1.5, reach = length(x, y);
-      if (reach > cfg.joinReach) {
-        x *= cfg.joinReach / reach;
-        y *= cfg.joinReach / reach;
-      }
+      var dt = t - track.t, lapsed = gone(track, t);
+      // The hand may be anywhere from where it was last seen (it stopped) to where its
+      // velocity takes it (it kept going; the drawn prediction is on that line).
+      var ahead = lapsed ? Math.min(dt, cfg.predictMs) : dt * 1.5;
+      var most = lapsed && s.side && s.side === track.side ? cfg.coastMax : cfg.joinReach;
+      var to = limit(track.v.x * ahead, track.v.y * ahead, most), x = to.x, y = to.y;
       var dx = s.palm.x - track.palm.x, dy = s.palm.y - track.palm.y;
       var k = x || y ? Math.max(0, Math.min(1, (dx * x + dy * y) / (x * x + y * y))) : 0;
       var far = length(dx - x * k, dy - y * k);
-      var lapsed = gone(track, t);
       var gate = lapsed ? cfg.joinDist :
         Math.min(cfg.joinMax, Math.max(cfg.joinDist, cfg.joinSpeed * dt / 1000));
       if (far > gate) return null;
@@ -801,20 +912,47 @@
       return {
         id: nextId++, side: s.side, other: 0, t: t, missed: false,
         points: copy(s.lm), palm: s.palm, v: { x: 0, y: 0 },
+        path: [{ t: t, x: s.palm.x, y: s.palm.y }],
         speed: s.lm.map(function () { return { x: 0, y: 0 }; }),
-        offset: null, from: 0, blend: 1
+        offset: null, from: 0, blend: 1,
+        closed: isClosed(s.lm, A),
+        score: s.hand.score, label: s.side, hits: 1, lastMiss: -Infinity, jitter: []
       };
+    }
+
+    // How far a sighting is from where steady movement would have put it, in hand sizes.
+    function note(track, s, t) {
+      var path = track.path, size = dist3(s.lm[0], s.lm[9], A);
+      if (path.length < 2 || !(size > 0)) return;
+      var a = path[path.length - 2], b = path[path.length - 1], k = (t - b.t) / (b.t - a.t);
+      track.jitter.push(length(s.palm.x - b.x - (b.x - a.x) * k, s.palm.y - b.y - (b.y - a.y) * k) / size);
+      if (track.jitter.length > cfg.jitterSamples) track.jitter.shift();
+    }
+
+    function quality(track, t) {
+      var sorted = track.jitter.slice().sort(function (a, b) { return a - b; });
+      var shaky = sorted.length && sorted[sorted.length >> 1] > cfg.jitterMax;
+      return !(track.score >= cfg.clearScore) || !track.label || track.label !== track.side ||
+        track.hits < cfg.clearSightings || t - track.lastMiss < cfg.missMs || shaky ? 'unsure' : 'clear';
     }
 
     function follow21(track, s, t) {
       var dt = t - track.t, back = gone(track, t);
       var before = lastAt === null ? null : shown(track, lastAt);
-      var last = track.palm;
+      track.score = s.hand.score;
+      track.label = s.side;
+      // From the model's own points, so smoothing does not delay letting go.
+      track.closed = isClosed(s.lm, A, track.closed);
       if (back) {
+        track.hits = 1;
+        track.lastMiss = t;
+        track.jitter = [];
         // The old filter state is out of date: take the sighting as it is.
         track.points = copy(s.lm);
         track.speed = s.lm.map(function () { return { x: 0, y: 0 }; });
       } else {
+        track.hits++;
+        note(track, s, t);
         track.points = track.points.map(function (p, i) {
           var m = s.lm[i], d = track.speed[i];
           var k = alpha(cfg.dCutoff, dt);
@@ -825,11 +963,10 @@
         });
       }
       track.palm = centre(track.points);
-      var gain = back ? 1 : cfg.velocityGain;
-      track.v = {
-        x: track.v.x + gain * ((track.palm.x - last.x) / dt - track.v.x),
-        y: track.v.y + gain * ((track.palm.y - last.y) / dt - track.v.y)
-      };
+      var path = track.path;
+      path.push({ t: t, x: s.palm.x, y: s.palm.y });
+      while (path.length > cfg.velocitySamples && t - path[0].t > cfg.velocityMs) path.shift();
+      track.v = fitVelocity(path);
       track.t = t;
       track.missed = false;
       if (s.side && s.side !== track.side) {
@@ -900,18 +1037,20 @@
       var out = found.map(function (s) {
         return {
           id: s.track.id, landmarks: copy(s.track.points), raw: s.lm,
-          handedness: s.hand.handedness, score: s.hand.score, predicted: false
+          handedness: s.hand.handedness, score: s.hand.score, predicted: false,
+          quality: quality(s.track, tMs), closed: s.track.closed
         };
       });
       tracks.forEach(function (k) {
-        if (k.missed) out.push(describe(k, copy(k.points), true));
+        if (k.missed) out.push(describe(k, copy(k.points), true, tMs));
       });
       return out;
     }
 
-    function describe(track, landmarks, predicted) {
+    function describe(track, landmarks, predicted, t) {
       return {
-        id: track.id, landmarks: landmarks, predicted: predicted, score: 0,
+        id: track.id, landmarks: landmarks, predicted: predicted, score: 0, closed: track.closed,
+        quality: predicted ? 'predicted' : quality(track, t),
         handedness: track.side === 'left' ? 'Left' : track.side === 'right' ? 'Right' : null
       };
     }
@@ -919,7 +1058,7 @@
     function at(tMs) {
       lastAt = tMs;
       return tracks.filter(function (k) { return tMs - k.t <= cfg.predictMs; }).map(function (k) {
-        return describe(k, shown(k, tMs), k.missed || tMs - k.t > cfg.staleMs);
+        return describe(k, shown(k, tMs), k.missed || tMs - k.t > cfg.staleMs, tMs);
       });
     }
 
@@ -928,7 +1067,7 @@
 
   root.Gestures = {
     create: create, createSwipe: createSwipe, createTracker: createTracker,
-    isFist: isFist, physicalSide: physicalSide
+    physicalSide: physicalSide, handOpenness: handOpenness, isClosed: isClosed, SHAPE: SHAPE
   };
 })(typeof window !== 'undefined' ? window : globalThis);
 
@@ -1098,9 +1237,10 @@
  *
  * window.HandTracker.start({video, assets, onReady, onFrame, onError}) -> {stop()}
  *   assets: base64 strings {bundle, loader, wasm, model}
- *   onFrame({hands: [{landmarks, handedness, score}], tMs}): raw (unmirrored) camera
+ *   onFrame({hands: [{landmarks, handedness, score}], tMs, delegate}): raw (unmirrored) camera
  *       coordinates, 0..1. handedness is the model's own 'Left' / 'Right' label (or null),
  *       NOT yet corrected for the unmirrored image; Gestures.physicalSide does that.
+ *       delegate: where the model runs, 'GPU' or (automatic fallback) 'CPU'.
  *   onImage(video, tMs): every new camera image, at camera rate, even while the model is busy
  *   onTick(tMs): every display frame, same clock (for drawing the tracked points)
  *   onError(message): fatal. Tracking has stopped and no more frames arrive.
@@ -1116,7 +1256,7 @@
 
   // Serialised into the worker, so it must not use anything from outside itself.
   function worker() {
-    let detector;
+    let detector, create, delegate;
 
     const bytes = (b64) => {
       const text = atob(b64);
@@ -1128,6 +1268,7 @@
 
     async function load(assets) {
       const wasm = blobURL(assets.wasm, 'application/wasm');
+      const loader = blobURL(assets.loader, 'text/javascript');
       // The only fetch allowed is the bundled wasm. This also blocks the
       // library's usage reporting; the page CSP is the second barrier.
       const realFetch = self.fetch.bind(self);
@@ -1137,30 +1278,51 @@
           : Promise.reject(new Error('Network is disabled'));
 
       importScripts(blobURL(assets.bundle, 'text/javascript'));
-      detector = await self.Vision.HandLandmarker.createFromOptions(
-        { wasmLoaderPath: blobURL(assets.loader, 'text/javascript'), wasmBinaryPath: wasm },
-        {
-          baseOptions: { modelAssetBuffer: bytes(assets.model), delegate: 'CPU' },
-          runningMode: 'VIDEO',
-          numHands: 2,
-          // MediaPipe's default for all three is 0.5. Lower loses a blurred hand less.
-          minHandDetectionConfidence: 0.35,
-          minHandPresenceConfidence: 0.3,
-          minTrackingConfidence: 0.3
-        }
-      );
+      create = async (use) => {
+        detector = await self.Vision.HandLandmarker.createFromOptions(
+          { wasmLoaderPath: loader, wasmBinaryPath: wasm },
+          {
+            baseOptions: { modelAssetBuffer: bytes(assets.model), delegate: use },
+            runningMode: 'VIDEO',
+            numHands: 2,
+            // MediaPipe's default for all three is 0.5. Lower loses a blurred hand less.
+            minHandDetectionConfidence: 0.35,
+            minHandPresenceConfidence: 0.3,
+            minTrackingConfidence: 0.3
+          }
+        );
+        delegate = use;
+      };
+      try {
+        await create('GPU');
+      } catch (err) {
+        await create('CPU');
+      }
+    }
+
+    // A GPU that fails while running is replaced by the CPU, once.
+    async function detect(bitmap, tMs) {
+      try {
+        return detector.detectForVideo(bitmap, tMs);
+      } catch (err) {
+        if (delegate !== 'GPU') throw err;
+        try { detector.close(); } catch (ignored) { /* already broken */ }
+        await create('CPU');
+        return detector.detectForVideo(bitmap, tMs);
+      }
     }
 
     self.onmessage = async ({ data }) => {
       try {
         if (data.type === 'load') {
           await load(data.assets);
-          self.postMessage({ type: 'ready' });
+          self.postMessage({ type: 'ready', delegate });
         } else {
-          const result = detector.detectForVideo(data.bitmap, data.tMs);
+          const result = await detect(data.bitmap, data.tMs);
           const labels = result.handedness || result.handednesses || [];
           self.postMessage({
             type: 'frame',
+            delegate,
             tMs: data.tMs,
             hands: result.landmarks.map((landmarks, i) => {
               const top = labels[i] && labels[i][0];
@@ -1237,7 +1399,7 @@
       try {
         const opened = await navigator.mediaDevices.getUserMedia({
           audio: false,
-          video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: 'user' }
+          video: { width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 30 }, facingMode: 'user' }
         });
         if (stopped) return opened.getTracks().forEach((track) => track.stop());
         stream = opened;
@@ -1267,7 +1429,7 @@
           }
           busy = false;
           lastResult = performance.now();
-          onFrame({ hands: data.hands, tMs: data.tMs });
+          onFrame({ hands: data.hands, tMs: data.tMs, delegate: data.delegate });
         };
         thread.postMessage({ type: 'load', assets });
       });
@@ -1297,15 +1459,17 @@
 (() => {
   'use strict';
   const $ = (id) => document.getElementById(id);
-  const video = $('video'), dots = $('dots'), toggle = $('toggle');
+  const video = $('video'), dots = $('dots'), setting = $('gestures');
   const WINDOW_MS = 10000;
-  let view = null, gestures = null, armed = false, live = false, failed = false, samples = [];
+  const SETTING_KEY = 'welderHandGestures';
+  let view = null, gestures = null, armed = false, live = false, samples = [];
+  let camera = null, assets = null, viewError = '', cameraError = '';
   let aspect = 4 / 3;
   // Page swipe: small grayscale copies of each camera image.
   const MOTION_WIDTH = 80;
   const small = document.createElement('canvas');
   const smallContext = small.getContext('2d', { willReadFrequently: true });
-  let swipe = null, track = null, gray = null, grabbing = false, turnShownUntil = 0, flashTimer = 0;
+  let swipe = null, track = null, gray = null, blockSwipe = false, turnShownUntil = 0, flashTimer = 0;
 
   function resetSwipe() {
     small.width = MOTION_WIDTH;
@@ -1322,10 +1486,19 @@
     flashTimer = setTimeout(() => box.classList.remove('on'), 350);
   }
 
-  function showError(message) {
+  function showErrors() {
     const box = $('error');
-    box.textContent += (box.textContent ? ' ' : '') + message;
-    box.hidden = false;
+    box.textContent = [viewError, cameraError].filter(Boolean).join(' ');
+    box.hidden = !box.textContent;
+  }
+
+  // On unless "off" was saved. Storage can be blocked, which also means on.
+  function loadSetting() {
+    try { return window.localStorage.getItem(SETTING_KEY) !== 'off'; } catch (err) { return true; }
+  }
+
+  function saveSetting(on) {
+    try { window.localStorage.setItem(SETTING_KEY, on ? 'on' : 'off'); } catch (err) { /* lasts until reload */ }
   }
 
   function showPage() {
@@ -1336,12 +1509,10 @@
     armed = on;
     // A fresh recogniser, so nothing held before the switch can move the view.
     gestures = on ? window.Gestures.create({ aspect }) : null;
-    grabbing = false;
+    blockSwipe = false;
     turnShownUntil = 0;
     resetSwipe();
-    toggle.setAttribute('aria-pressed', String(on));
-    toggle.textContent = 'Gestures: ' + (on ? 'ON' : 'OFF');
-    if (live) $('state').textContent = on ? 'Ready' : 'Gestures off';
+    if (on) $('state').textContent = 'Ready';
   }
 
   function apply(event) {
@@ -1354,13 +1525,14 @@
     showPage();
   }
 
-  // Predicted hands (the model has lost them) are drawn fainter.
+  // Colour is how well the hand is tracked, not what it is doing (see the legend).
+  const DOTS = { clear: '#4dff9a', unsure: '#ff8c42', predicted: '#c8d0d8' };
   function drawDots(hands) {
     const ctx = dots.getContext('2d');
     ctx.clearRect(0, 0, dots.width, dots.height);
-    for (const { landmarks, predicted } of hands) {
-      ctx.globalAlpha = predicted ? 0.35 : 1;
-      ctx.fillStyle = window.Gestures.isFist(landmarks, aspect) ? '#ff8c42' : '#4dff9a';
+    for (const { landmarks, quality } of hands) {
+      ctx.globalAlpha = quality === 'predicted' ? 0.35 : 1;
+      ctx.fillStyle = DOTS[quality];
       for (const p of landmarks) {
         ctx.beginPath();
         ctx.arc(p.x * dots.width, p.y * dots.height, dots.width / 130, 0, 2 * Math.PI);
@@ -1369,40 +1541,48 @@
     }
   }
 
-  function readout(hands, tMs) {
+  function readout(hands, tracked, tMs, delegate) {
     samples.push({
       tMs,
       count: hands.length,
-      fist: hands.some((hand) => window.Gestures.isFist(hand.landmarks, aspect))
+      closed: tracked.some((hand) => !hand.predicted && hand.closed),
+      open: tracked.some((hand) => !hand.predicted && !hand.closed),
+      clear: tracked.some((hand) => hand.quality === 'clear'),
+      unsure: tracked.some((hand) => hand.quality === 'unsure')
     });
     while (samples.length && tMs - samples[0].tMs > WINDOW_MS) samples.shift();
     const percent = (test) => Math.round(100 * samples.filter(test).length / samples.length) + '%';
     $('one').textContent = percent((s) => s.count === 1);
     $('two').textContent = percent((s) => s.count === 2);
-    $('fist').textContent = percent((s) => s.fist);
+    $('closed').textContent = percent((s) => s.closed);
+    $('open').textContent = percent((s) => s.open);
+    $('clear').textContent = percent((s) => s.clear);
+    $('unsure').textContent = percent((s) => s.unsure);
     const seconds = (tMs - samples[0].tMs) / 1000;
     const rate = seconds > 0 ? ((samples.length - 1) / seconds).toFixed(0) + ' per second' : '';
-    $('frames').textContent = samples.length + ' frames ' + rate;
+    $('frames').textContent = samples.length + ' frames ' + rate + ', model on ' + delegate;
   }
 
-  // Shown with gestures on or off, so the labelling can be checked before use.
-  function showSides(hands) {
-    const names = hands.map((hand) => {
+  // Shown whether or not the view is moving, so the labelling can be checked.
+  // Seen hands come first from the tracker, in the model's order.
+  function showSides(hands, tracked) {
+    const names = hands.map((hand, i) => {
       const side = hand.score >= 0.6 ? window.Gestures.physicalSide(hand.handedness) : null;
-      return side ? side.toUpperCase() : 'unknown';
+      const shape = tracked[i] && !tracked[i].predicted ? (tracked[i].closed ? ' closed' : ' open') : '';
+      return (side ? side.toUpperCase() : 'unknown') + shape;
     });
     $('side').textContent = names.join(' + ') || 'none';
   }
 
   // The "Hand seen" line and glove test report the model itself, so they get its own hands.
-  function onFrame({ hands, tMs }) {
+  function onFrame({ hands, tMs, delegate }) {
     const tracked = track.see(hands, tMs);
     swipe.see(tracked, tMs);
-    showSides(hands);
-    readout(hands, tMs);
+    showSides(hands, tracked);
+    readout(hands, tracked, tMs, delegate);
     if (!armed) return;
     const out = gestures.update(tracked, tMs);
-    grabbing = out.grabbing;
+    blockSwipe = out.blockSwipe;
     out.events.forEach(apply);
     if (performance.now() >= turnShownUntil) $('state').textContent = out.state;
   }
@@ -1418,7 +1598,7 @@
     for (let i = 0; i < gray.length; i++) {
       gray[i] = (rgba[4 * i] * 77 + rgba[4 * i + 1] * 150 + rgba[4 * i + 2] * 29) >> 8;
     }
-    const out = swipe.update(gray, tMs, grabbing);
+    const out = swipe.update(gray, tMs, blockSwipe);
     // The preview is mirrored by CSS, so position the dot in raw camera terms.
     const dot = $('motion').firstElementChild;
     dot.hidden = out.x === null;
@@ -1436,33 +1616,60 @@
     dots.width = video.videoWidth;
     dots.height = video.videoHeight;
     $('preview').style.aspectRatio = String(aspect);
-    toggle.disabled = false;
     track = window.Gestures.createTracker({ aspect });
-    setArmed(armed);
+    setArmed(true);
+  }
+
+  // Forget everything seen by a camera that has stopped.
+  function idle(state, frames) {
+    live = false;
+    setArmed(false);
+    drawDots([]);
+    samples = [];
+    for (const id of ['side', 'one', 'two', 'closed', 'open', 'clear', 'unsure']) $(id).textContent = '–';
+    const dot = $('motion').firstElementChild;
+    dot.hidden = true;
+    $('motion').classList.toggle('ignored', false);
+    $('state').textContent = state;
+    $('frames').textContent = frames;
   }
 
   function onError(message) {
-    failed = true;
-    live = false;
-    setArmed(false);
-    toggle.disabled = true;
-    drawDots([]);
-    $('side').textContent = '–';
-    $('state').textContent = 'No hand control';
-    $('frames').textContent = 'stopped';
-    showError(message + ' Arrow keys still change pages.');
+    camera = null;
+    idle('No hand control', 'stopped');
+    cameraError = message + ' Arrow keys still change pages.';
+    showErrors();
+  }
+
+  function startCamera() {
+    idle('Starting camera and hand model…', 'no frames yet');
+    camera = window.HandTracker.start({ video, assets, onReady, onImage, onTick, onFrame, onError });
+  }
+
+  function stopCamera() {
+    if (camera) camera.stop();
+    camera = null;
+    cameraError = '';
+    showErrors();
+    idle('Gestures off', 'camera off');
   }
 
   function start() {
     try {
       view = window.View.init($('view'));
     } catch (err) {
-      showError('The 3D view failed (WebGL): ' + err.message + '.');
+      viewError = 'The 3D view failed (WebGL): ' + err.message + '.';
+      showErrors();
     }
     showPage();
 
-    toggle.disabled = true;
-    toggle.addEventListener('click', () => { if (live && !failed) setArmed(!armed); });
+    setting.checked = loadSetting();
+    setting.addEventListener('change', () => {
+      saveSetting(setting.checked);
+      // Off then on also retries a camera that failed.
+      stopCamera();
+      if (setting.checked) startCamera();
+    });
     $('reset').addEventListener('click', () => { if (view) view.reset(); });
     window.addEventListener('keydown', (event) => {
       if (event.key !== 'ArrowRight' && event.key !== 'ArrowLeft') return;
@@ -1476,13 +1683,14 @@
       $('license-text').textContent = new TextDecoder().decode(Uint8Array.from(raw, (c) => c.charCodeAt(0)));
     }, { once: true });
 
-    const assets = {};
+    assets = {};
     for (const name of ['bundle', 'loader', 'wasm', 'model']) {
       const node = $('asset-' + name);
       assets[name] = node.textContent.trim();
       node.remove();
     }
-    window.HandTracker.start({ video, assets, onReady, onImage, onTick, onFrame, onError });
+    if (setting.checked) startCamera();
+    else stopCamera();
   }
 
   start();
